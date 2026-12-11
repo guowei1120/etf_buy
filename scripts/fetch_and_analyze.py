@@ -85,14 +85,38 @@ def get_etf_metrics(symbol: str, name: str, spot_df: pd.DataFrame) -> dict:
 def fetch_market_snapshot() -> dict:
     today = datetime.now().strftime("%Y-%m-%d")
 
-    spot_df = with_retry(ak.fund_etf_spot_em, retries=2, delay=2.0, default=pd.DataFrame())
+    spot_df = with_retry(
+        lambda: ak.fund_etf_spot_em(),
+        retries=2,
+        delay=2.0,
+        default=pd.DataFrame(),
+    )
 
     cn_10y = None
-    bond_df = with_retry(ak.bond_zh_us_rate, retries=2, delay=2.0, default=pd.DataFrame())
-    if bond_df is not None and not bond_df.empty and "中国国债收益率10年" in bond_df.columns:
-        valid_cn = bond_df["中国国债收益率10年"].dropna()
-        if not valid_cn.empty:
-            cn_10y = round(float(valid_cn.iloc[-1]), 3)
+    bond_df = with_retry(
+        lambda: ak.bond_zh_us_yield_em(),
+        retries=2,
+        delay=2.0,
+        default=pd.DataFrame(),
+    )
+    if bond_df is not None and not bond_df.empty:
+        target_col = None
+        for col in ["中国国债收益率10年", "中国10年国债收益率", "10年期中国国债收益率"]:
+            if col in bond_df.columns:
+                target_col = col
+                break
+        if target_col is None:
+            for col in bond_df.columns:
+                if "10年" in str(col) and ("中国" in str(col) or "CN" in str(col).upper()):
+                    target_col = col
+                    break
+
+        if target_col:
+            valid_cn = pd.to_numeric(bond_df[target_col], errors="coerce").dropna()
+            if not valid_cn.empty:
+                cn_10y = round(float(valid_cn.iloc[-1]), 3)
+        else:
+            print("WARN bond_zh_us_yield_em columns:", bond_df.columns.tolist())
 
     tech_chg = None
     tech_hist = with_retry(
@@ -127,41 +151,4 @@ def analyze_with_llm(snapshot: dict) -> str:
    - 分歧与拥挤度：恒生科技走强（>1%）且红利回调或成交温和。
    - 均线与回撤：收盘价贴近/低于 MA20 或 MA60，或较近 20 日高点回撤 >= 3%。
    - 折溢价与除息：溢价率 <= 0.2%；若当日为除息日，单独提醒跳空含除息因素。
-3. 控制在 250 字以内，先给每只 ETF 得分与【分批建仓 / 观望等待 / 暂缓追高】结论，再写 1 句执行提示。
-
-输入数据：
-{json.dumps(snapshot, ensure_ascii=False, indent=2)}
-"""
-
-    resp = requests.post(
-        f"{base_url}/chat/completions",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": model,
-            "temperature": 0.2,
-            "messages": [{"role": "user", "content": prompt}],
-        },
-        timeout=60,
-    )
-    resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"].strip()
-
-
-def send_notification(text: str) -> None:
-    webhook = os.environ.get("WEBHOOK_URL", "").strip()
-    if not webhook:
-        print(text)
-        return
-
-    payload = {"msgtype": "text", "text": {"content": text}}
-    resp = requests.post(webhook, json=payload, timeout=15)
-    resp.raise_for_status()
-
-
-if __name__ == "__main__":
-    snapshot = fetch_market_snapshot()
-    report = analyze_with_llm(snapshot)
-    send_notification(report)
+3. 控制
