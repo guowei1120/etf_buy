@@ -1,0 +1,31 @@
+name: HK Dividend ETF Signal Check
+
+on:
+  schedule:
+    # 北京时间 15:15 = UTC 07:15，周一至周五触发
+    - cron: "15 7 * * 1-5"
+  workflow_dispatch: {} # 支持在 Actions 页面手动点一下立即测试
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run ETF signal workflow
+        env:
+          TZ: Asia/Shanghai
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+        run: python scripts/fetch_and_analyze.py
