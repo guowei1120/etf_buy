@@ -8,12 +8,10 @@ import requests
 
 
 def with_retry(fn, retries: int = 3, delay: float = 2.0, default=None):
-    last_err = None
     for attempt in range(retries):
         try:
             return fn()
-        except Exception as exc:
-            last_err = exc
+        except Exception:
             if attempt < retries - 1:
                 time.sleep(delay * (attempt + 1))
     return default
@@ -35,7 +33,6 @@ def get_etf_metrics(symbol: str, name: str, spot_df: pd.DataFrame) -> dict:
         "recent_notice": None,
     }
 
-    # 1. 拉取历史日线，计算收盘价、涨跌幅、MA20、MA60、近20日高点回撤
     hist = with_retry(
         lambda: ak.fund_etf_hist_em(symbol=symbol, period="daily", adjust=""),
         retries=3,
@@ -62,7 +59,6 @@ def get_etf_metrics(symbol: str, name: str, spot_df: pd.DataFrame) -> dict:
         except Exception as exc:
             result["recent_notice"] = f"历史行情解析失败: {exc}"
 
-    # 2. 从实时快照提取 IOPV 与折溢价率（不同版本列名可能略有差异，按实际返回核对）
     if spot_df is not None and not spot_df.empty:
         try:
             row = spot_df[spot_df["代码"].astype(str) == symbol]
@@ -144,11 +140,48 @@ def analyze_with_llm(snapshot: dict) -> str:
     base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     model = os.environ.get("LLM_MODEL", "gpt-4o-mini")
 
-    prompt = f"""你是严格的 ETF 买入信号审核助手。请仅根据下方 JSON 数据评估 513530 和 520550 是否适合买入：
-1. 严禁编造 JSON 中没有或为 null 的数字；若某项为 null，明确写“数据缺失”。
-2. 按4项打分（每项1分，满分4分）：
-   - 股息性价比：跟踪指数股息率 > 5.5% 且与 10 年期国债利差 > 3.5%。
-   - 分歧与拥挤度：恒生科技走强（>1%）且红利回调或成交温和。
-   - 均线与回撤：收盘价贴近/低于 MA20 或 MA60，或较近 20 日高点回撤 >= 3%。
-   - 折溢价与除息：溢价率 <= 0.2%；若当日为除息日，单独提醒跳空含除息因素。
-3. 控制
+    snapshot_json = json.dumps(snapshot, ensure_ascii=False, indent=2)
+    prompt = (
+        "你是严格的 ETF 买入信号审核助手。请仅根据下方 JSON 数据评估 513530 和 520550 是否适合买入：\n"
+        "1. 严禁编造 JSON 中没有或为 null 的数字；若某项为 null，明确写“数据缺失”。\n"
+        "2. 按4项打分（每项1分，满分4分）：\n"
+        "   - 股息性价比：跟踪指数股息率 > 5.5% 且与 10 年期国债利差 > 3.5%。\n"
+        "   - 分歧与拥挤度：恒生科技走强（>1%）且红利回调或成交温和。\n"
+        "   - 均线与回撤：收盘价贴近/低于 MA20 或 MA60，或较近 20 日高点回撤 >= 3%。\n"
+        "   - 折溢价与除息：溢价率 <= 0.2%；若当日为除息日，单独提醒跳空含除息因素。\n"
+        "3. 控制在 250 字以内，先给每只 ETF 得分与【分批建仓 / 观望等待 / 暂缓追高】结论，再写 1 句执行提示。\n\n"
+        f"输入数据：\n{snapshot_json}"
+    )
+
+    resp = requests.post(
+        f"{base_url}/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": model,
+            "temperature": 0.2,
+            "messages": [{"role": "user", "content": prompt}],
+        },
+        timeout=60,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"].strip()
+
+
+def send_notification(text: str) -> None:
+    webhook = os.environ.get("WEBHOOK_URL", "").strip()
+    if not webhook:
+        print(text)
+        return
+
+    payload = {"msgtype": "text", "text": {"content": text}}
+    resp = requests.post(webhook, json=payload, timeout=15)
+    resp.raise_for_status()
+
+
+if __name__ == "__main__":
+    snapshot = fetch_market_snapshot()
+    report = analyze_with_llm(snapshot)
+    send_notification(report)
